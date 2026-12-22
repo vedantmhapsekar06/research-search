@@ -1,0 +1,137 @@
+{
+  "dataset": "NFCorpus (BEIR)",
+  "papers": 3633,
+  "questions": 323,
+  "model": "BAAI/bge-small-en-v1.5",
+  "dense_weight": 0.7,
+  "scan_limit": 20,
+  "dev_sweep": {
+    "0.0": 0.2888,
+    "0.1": 0.311,
+    "0.2": 0.317,
+    "0.3": 0.3204,
+    "0.4": 0.3275,
+    "0.5": 0.3321,
+    "0.6": 0.3358,
+    "0.7": 0.3394,
+    "0.8": 0.338,
+    "0.9": 0.3374,
+    "1.0": 0.3254
+  },
+  "overall": {
+    "keyword": {
+      "ndcg10": 0.3218,
+      "success1": 0.4427,
+      "success5": 0.6533,
+      "success10": 0.6904,
+      "scanned": 7.3251
+    },
+    "meaning": {
+      "ndcg10": 0.3449,
+      "success1": 0.4458,
+      "success5": 0.6378,
+      "success10": 0.7028,
+      "scanned": 7.0588
+    },
+    "hybrid": {
+      "ndcg10": 0.3685,
+      "success1": 0.4954,
+      "success5": 0.6966,
+      "success10": 0.7307,
+      "scanned": 6.4365
+    }
+  },
+  "phrased": {
+    "questions": 131,
+    "systems": {
+      "keyword": {
+        "ndcg10": 0.2881,
+        "success1": 0.4046,
+        "success5": 0.6947,
+        "success10": 0.7328,
+        "scanned": 6.5115
+      },
+      "meaning": {
+        "ndcg10": 0.3402,
+        "success1": 0.4733,
+        "success5": 0.7023,
+        "success10": 0.8015,
+        "scanned": 5.3969
+      },
+      "hybrid": {
+        "ndcg10": 0.3475,
+        "success1": 0.5038,
+        "success5": 0.7405,
+        "success10": 0.8015,
+        "scanned": 5.229
+      }
+    }
+  },
+  "short": {
+    "questions": 192,
+    "systems": {
+      "keyword": {
+        "ndcg10": 0.3448,
+        "success1": 0.4688,
+        "success5": 0.625,
+        "success10": 0.6615,
+        "scanned": 7.8802
+      },
+      "meaning": {
+        "ndcg10": 0.3481,
+        "success1": 0.4271,
+        "success5": 0.5938,
+        "success10": 0.6354,
+        "scanned": 8.1927
+      },
+      "hybrid": {
+        "ndcg10": 0.3828,
+        "success1": 0.4896,
+        "success5": 0.6667,
+        "success10": 0.6823,
+        "scanned": 7.2604
+      }
+    }
+  },
+  "difference": {
+    "ndcg10": {
+      "mean": 0.0467,
+      "ci95": [
+        0.0339,
+        0.0609
+      ]
+    },
+    "success1": {
+      "mean": 0.0526,
+      "ci95": [
+        0.0186,
+        0.0898
+      ]
+    },
+    "success5": {
+      "mean": 0.0433,
+      "ci95": [
+        0.0186,
+        0.0712
+      ]
+    },
+    "success10": {
+      "mean": 0.0402,
+      "ci95": [
+        0.0155,
+        0.0681
+      ]
+    },
+    "scanned": {
+      "mean": -0.8885,
+      "ci95": [
+        -1.2539,
+        -0.548
+      ]
+    }
+  },
+  "median_ms": {
+    "keyword": 0.8,
+    "hybrid": 11.3
+  }
+}
