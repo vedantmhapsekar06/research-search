@@ -1,6 +1,6 @@
 import pytest
 
-from backend import dashboard, guard, openalex, reader, search
+from backend import guard, openalex, reader, search
 from backend.store import Store
 
 
@@ -9,7 +9,6 @@ def private_store(monkeypatch, tmp_path):
     """Searches made by tests never reach the real history or cache."""
     store = Store(tmp_path / "history.db")
     monkeypatch.setattr(search, "store", store)
-    monkeypatch.setattr(dashboard, "store", store)
     monkeypatch.setattr(reader, "store", store)
 
 

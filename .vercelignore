@@ -1,0 +1,15 @@
+# What stays off Vercel. The built site in frontend/dist is sent, so build it first.
+.env
+.env.*
+.venv
+.git
+.claude
+data
+docs
+tests
+deploy
+requirements.txt
+frontend/node_modules
+frontend/src
+**/__pycache__
+.pytest_cache

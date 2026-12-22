@@ -7,7 +7,7 @@ import math
 import numpy as np
 
 from . import arxiv, llm, openalex, sources
-from .ranking import BM25, content_words, embed_passages, embed_query, fuse, split_sentences, tokenize, words
+from .ranking import BM25, content_words, embed_passages, embed_query, fuse, meaning_is_down, split_sentences, tokenize, words
 from .store import store
 
 KEYWORD_LIMIT = 25  # per keyword query; the semantic index supplies up to 50 more
@@ -270,6 +270,8 @@ async def search(question, year_from=None, open_only=False, limit=30, year_to=No
     ranked = await asyncio.to_thread(rank, candidates, question, academic)
     top = shortlist(ranked, found_by, len(alternatives), limit)
     await asyncio.to_thread(add_highlights, top, question)
+    if meaning_is_down():
+        notice = " ".join(filter(None, [notice, "Ranking by meaning is unavailable right now, so papers are in order of matching words."]))
     semantic_ids = {p["id"] for p in semantic}
     for p in top:
         p["matched_by"] = "meaning" if p["id"] in semantic_ids else "words"

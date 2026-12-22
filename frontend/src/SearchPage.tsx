@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, byline, cited, type Filters, type Paper, safeUrl, type SearchResult } from "./api";
 import { LiteratureMap } from "./LiteratureMap";
 import { AskForm, Confidence, EXAMPLES, PickButton, useExplanation, useLlm, useTitle } from "./parts";
+import { addRecent } from "./recent";
 import { keepSearch, paperLink, readRoute } from "./router";
 
 const NO_QUESTIONS: string[] = [];
@@ -82,6 +83,7 @@ export function SearchPage() {
       .search(query.q, query, controller.signal)
       .then((r) => {
         remembered.set(key, r);
+        addRecent(query.q, searchLink(query));
         setResult(r);
         setShown(lengths.get(key) ?? FIRST);
         setLoading(false);

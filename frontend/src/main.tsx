@@ -78,8 +78,7 @@ function App() {
           arXiv for use of its open access interoperability.
         </p>
         <p>
-          Recent searches are kept for 90 days with an anonymous cookie; you can clear them on the dashboard. Questions and
-          paper text are sent to Groq to write the AI parts, so leave out personal details.
+          Recent searches stay in this browser; you can clear them on the dashboard. Questions and paper text are sent to Groq to write the AI parts, so leave out personal details.
         </p>
       </footer>
     </>

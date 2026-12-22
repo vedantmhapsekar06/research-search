@@ -11,9 +11,6 @@ from .config import DATA_DIR
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, value BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS searches (
-  visitor TEXT NOT NULL, query TEXT NOT NULL, filters TEXT NOT NULL, papers TEXT NOT NULL,
-  created REAL NOT NULL, PRIMARY KEY (visitor, query));
 CREATE TABLE IF NOT EXISTS study_sessions (
   id TEXT PRIMARY KEY, number INTEGER NOT NULL UNIQUE, created REAL NOT NULL,
   swap_labels INTEGER NOT NULL, sus TEXT, preferred TEXT, finished REAL);

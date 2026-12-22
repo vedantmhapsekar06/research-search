@@ -3,7 +3,7 @@ from . import arxiv, openalex
 
 
 async def by_ids(ids):
-    preprints = arxiv.recall([i for i in ids if i.startswith("A")])
+    preprints = await arxiv.recall([i for i in ids if i.startswith("A")])
     works = [i for i in ids if i.startswith("W")]
     try:
         return (await openalex.by_ids(works) if works else []) + preprints

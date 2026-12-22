@@ -9,3 +9,5 @@ frontend/dist/
 .vscode/
 .idea/
 .claude/
+.vercel/
+.env.local

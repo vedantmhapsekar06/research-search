@@ -73,20 +73,6 @@ export interface Filters {
   open: boolean;
 }
 
-export interface Dashboard {
-  recent: {
-    query: string;
-    searched_at: number;
-    filters: {
-      year_from: number | null;
-      year_to: number | null;
-      open_only: boolean;
-      kind: string | null;
-      min_citations: number;
-    };
-  }[];
-}
-
 export interface PaperDetails extends Omit<Paper, "citations" | "rank" | "confidence"> {
   type: string | null;
   citations: number | null;
@@ -190,8 +176,6 @@ export const api = {
   variables: (ids: string) =>
     request<Pick<GraphStep, "message" | "nodes" | "edges">>(`/api/graph/variables?ids=${ids}`),
   expand: (id: string) => request<Pick<GraphStep, "nodes" | "edges">>(`/api/graph/expand/${id}`),
-  dashboard: () => request<Dashboard>("/api/dashboard"),
-  clearRecent: () => request("/api/dashboard/recent", { method: "DELETE" }),
   paper: (id: string, question: string) =>
     request<PaperDetails>(`/api/papers/${encodeURIComponent(id)}${question ? `?${new URLSearchParams({ q: question })}` : ""}`),
   compare: (ids: string[]) => post<Comparison>("/api/compare", { ids }),

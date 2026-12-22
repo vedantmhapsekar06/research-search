@@ -1,0 +1,17 @@
+# Used by Vercel only; everywhere else, install requirements.txt. The embedding model is left out because
+# Cloudflare runs it there. Keep the versions the same as in requirements.txt.
+[project]
+name = "research-search"
+version = "1.0.0"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi==0.168.4",
+    "httpx==0.29.0",
+    "numpy==2.4.6",
+    "py-rust-stemmers==0.1.8",
+    "pypdf==7.4.2",
+    "python-dotenv==1.2.4",
+]
+
+[tool.vercel]
+entrypoint = "backend.main:app"

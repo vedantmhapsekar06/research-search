@@ -1,11 +1,13 @@
 """What matters once strangers can reach the server, and what the page shows first."""
 import asyncio
+import json
 
 import httpx
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import extract, graph, guard, main, openalex, search, sources
+from backend import arxiv, extract, graph, guard, main, openalex, ranking, search, sources
 from backend.store import Store
 from test_core import paper
 
@@ -87,6 +89,13 @@ def test_too_many_requests_get_a_clear_answer(client, monkeypatch):
     assert all(client.get("/api/health").status_code == 200 for _ in range(5))  # a host checks this constantly
 
 
+def test_addresses_holding_the_api_key_are_not_logged(caplog):
+    caplog.set_level("INFO")
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200))) as http:
+        http.get("https://example.org/", params={"api_key": "secret"})
+    assert "secret" not in caplog.text
+
+
 def test_every_answer_has_safe_headers(client):
     for path in ("/api/status", "/api/nothing", "/"):
         headers = client.get(path).headers
@@ -111,6 +120,69 @@ def test_an_unexpected_fault_hides_its_details(client, monkeypatch):
 def test_a_slow_ai_answer_ends_before_a_host_would_cut_it_off(monkeypatch):
     monkeypatch.setattr(main, "AI_SECONDS", 0.01)
     assert asyncio.run(main.in_time(asyncio.sleep(5, "late"))) is None
+
+
+# Hosted without the model or a lasting disk
+
+@pytest.fixture
+def cloud(monkeypatch, tmp_path):
+    """Pretend Cloudflare runs the model; `replies` holds the status codes it will give."""
+    asked, replies = [], []
+
+    def handle(request):
+        texts = json.loads(request.content)["text"]
+        asked.append(texts)
+        status = replies.pop(0) if replies else 200
+        return httpx.Response(status, json={"result": {"data": [[len(t), 1.0] + [0.0] * 382 for t in texts]}, "success": True})
+    monkeypatch.setattr(ranking, "REMOTE", True)
+    monkeypatch.setattr(ranking, "_down_until", 0.0)
+    monkeypatch.setattr(ranking, "_http", httpx.Client(transport=httpx.MockTransport(handle)))
+    monkeypatch.setattr(ranking, "store", Store(tmp_path / "c.db"))
+    return asked, replies
+
+
+def test_remote_vectors_keep_their_order_and_are_remembered(cloud):
+    asked, _ = cloud
+    texts = ["x" * n for n in range(1, 251)]
+    vectors = ranking.embed_passages(texts)
+    assert sorted(len(batch) for batch in asked) == [50, 100, 100]
+    assert np.allclose(vectors[:, 0] / vectors[:, 1], range(1, 251), rtol=1e-3) and np.allclose(np.linalg.norm(vectors, axis=1), 1)
+    ranking.embed_passages(texts)
+    assert len(asked) == 3
+
+
+def test_ranking_falls_back_to_words_when_the_remote_model_is_out(cloud):
+    asked, replies = cloud
+    replies += [500]  # a brief fault is retried
+    assert ranking.embed_passages(["sleep"]).any() and not ranking.meaning_is_down()
+    replies += [429]
+    papers = [paper("W1", "Bridges", "Steel in salt air."), paper("W2", "Sleep", "Sleep and exam results.")]
+    assert [p["id"] for p in search.rank(papers, "sleep exam")] == ["W2", "W1"]
+    assert ranking.meaning_is_down()
+    calls = len(asked)
+    assert not ranking.embed_passages(["other"]).any() and len(asked) == calls  # left alone for a minute, and not remembered
+    assert ranking.store.query("SELECT COUNT(*) AS n FROM vectors")[0]["n"] == 1
+
+
+def test_preprints_unknown_to_a_restarted_server_are_fetched_again(monkeypatch, tmp_path):
+    asked = []
+
+    async def get(params):
+        asked.append(params["id_list"])
+        return """<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/2401.00001v2</id>
+        <title>Found</title><summary>Text.</summary><published>2024-01-01</published></entry></feed>"""
+    monkeypatch.setattr(arxiv, "store", Store(tmp_path / "x.db"))
+    monkeypatch.setattr(arxiv, "_get", get)
+    for _ in range(2):
+        assert [p["title"] for p in asyncio.run(arxiv.recall(["A2401.00001"]))] == ["Found"]
+    assert asked == ["2401.00001"]
+
+
+def test_visitors_are_told_apart_behind_vercel(client, monkeypatch):
+    monkeypatch.setattr(guard, "ON_VERCEL", True)
+    monkeypatch.setattr(guard, "limiter", guard.Limiter({"search": (9, 9), "ai": (9, 9), "other": (1, 9)}))
+    codes = [client.get("/api/status", headers={"x-real-ip": ip}).status_code for ip in ("1.1.1.1", "2.2.2.2", "1.1.1.1")]
+    assert codes == [200, 200, 429]
 
 
 # Sources and storage
@@ -140,7 +212,6 @@ def test_a_brief_fault_at_openalex_is_retried_once(monkeypatch, tmp_path, answer
 
 
 def test_tidying_removes_only_expired_entries_and_the_oldest_vectors(tmp_path):
-    import numpy as np
     store = Store(tmp_path / "t.db")
     store.put("old", 1, days=-1)
     store.put("new", 2)

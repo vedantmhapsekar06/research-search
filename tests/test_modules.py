@@ -1,10 +1,10 @@
-"""Dashboard, filters, paper details, authors on the map, comparison and the research assistant."""
+"""Filters, paper details, authors on the map, comparison and the research assistant."""
 import asyncio
 
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import arxiv, assistant, dashboard, graph, llm, main, openalex, reader, search, sources
+from backend import arxiv, assistant, graph, llm, main, openalex, reader, search, sources
 from test_core import paper
 
 ABSTRACT = "We surveyed 200 nurses about sleep. Short sleep reduced recall of patient details by a third."
@@ -51,28 +51,6 @@ def fake_search(monkeypatch, papers=("W1",)):
         return {"question": question, "papers": [paper(i) for i in papers]}
     monkeypatch.setattr(main, "search", run)
     return seen
-
-
-# Dashboard
-
-def test_recent_searches_belong_to_one_visitor_and_can_be_cleared(client, monkeypatch):
-    fake_search(monkeypatch)
-    for q in ("first question", "second question", "first question"):
-        response = client.get("/api/search", params={"q": q, "year_from": 2020})
-    assert response.status_code == 200
-    recent = client.get("/api/dashboard").json()["recent"]
-    assert [r["query"] for r in recent] == ["first question", "second question"]
-    assert recent[0]["filters"]["year_from"] == 2020
-    assert TestClient(main.app).get("/api/dashboard").json()["recent"] == []
-    assert client.delete("/api/dashboard/recent").json() == {"deleted": 2}
-    assert client.get("/api/dashboard").json()["recent"] == []
-
-
-def test_visitor_cookie_is_private_and_a_damaged_one_is_replaced(client, monkeypatch):
-    fake_search(monkeypatch)
-    response = client.get("/api/search", params={"q": "sleep"}, headers={"cookie": f"{main.VISITOR}=bad!"})
-    cookie = response.headers["set-cookie"].lower()
-    assert response.status_code == 200 and "httponly" in cookie and "samesite=lax" in cookie
 
 
 # Filters and confidence

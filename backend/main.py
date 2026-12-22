@@ -2,18 +2,16 @@
 import asyncio
 import json
 import logging
-import re
-import secrets
 import threading
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Cookie, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import assistant, dashboard, graph, llm, openalex, reader, sources, study
+from . import assistant, graph, llm, openalex, reader, sources, study
 from .config import BENCHMARK_FILE, FRONTEND_DIST, STUDY_ENABLED
 from .guard import Guard
 from .ranking import embed_query
@@ -21,6 +19,9 @@ from .search import explain, match_for, search
 from .store import store
 
 log = logging.getLogger(__name__)
+# At "info" these write every address requested, and OpenAlex takes its key in the address.
+for name in ("httpx", "httpcore"):
+    logging.getLogger(name).setLevel(logging.WARNING)
 
 
 @asynccontextmanager
@@ -83,25 +84,13 @@ def status():
     return {"llm": llm.enabled()}
 
 
-VISITOR = "research_search_visitor"
-
-
-def known_visitor(cookie: Annotated[str | None, Cookie(alias=VISITOR)] = None):
-    """The visitor's random id, or None. A damaged cookie means a new visitor, not an error."""
-    return cookie if cookie and re.fullmatch(r"[\w-]{20,60}", cookie) else None
-
-
-Visitor = Annotated[str | None, Depends(known_visitor)]
-
-
 # Ranking uses every processor core, so searches past a few at once only slow each other down.
 AT_ONCE, QUEUE_SECONDS = 3, 40
 searching = asyncio.Semaphore(AT_ONCE)
 
 
 @app.get("/api/search")
-async def search_papers(request: Request, response: Response, visitor: Visitor,
-                        q: Annotated[str, Query(min_length=3, max_length=500)],
+async def search_papers(q: Annotated[str, Query(min_length=3, max_length=500)],
                         year_from: Annotated[int | None, Query(ge=1800, le=2100)] = None,
                         year_to: Annotated[int | None, Query(ge=1800, le=2100)] = None,
                         open_only: bool = False,
@@ -117,24 +106,7 @@ async def search_papers(request: Request, response: Response, visitor: Visitor,
         result = await search(q, year_from, open_only, year_to=year_to, kind=kind, min_citations=min_citations)
     finally:
         searching.release()
-    if not visitor:
-        visitor = secrets.token_urlsafe(24)
-        response.set_cookie(VISITOR, visitor, max_age=dashboard.KEEP_DAYS * 86400, httponly=True, samesite="lax",
-                            secure=request.url.scheme == "https")
-    dashboard.remember(visitor, result["question"], {
-        "year_from": year_from, "year_to": year_to, "open_only": open_only, "kind": kind,
-        "min_citations": min_citations}, result["papers"])
     return result
-
-
-@app.get("/api/dashboard")
-def dashboard_page(visitor: Visitor):
-    return {"recent": dashboard.recent(visitor) if visitor else []}
-
-
-@app.delete("/api/dashboard/recent")
-def clear_recent(visitor: Visitor):
-    return {"deleted": dashboard.forget(visitor) if visitor else 0}
 
 
 async def chosen(ids):

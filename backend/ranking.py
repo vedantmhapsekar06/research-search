@@ -1,15 +1,19 @@
-"""Local ranking: BM25 for exact words, sentence embeddings for meaning, and their fusion."""
+"""Ranking: BM25 for exact words, sentence embeddings for meaning, and their fusion."""
 import hashlib
+import logging
 import math
 import os
 import re
 import threading
+import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
+import httpx
 import numpy as np
 from py_rust_stemmers import SnowballStemmer
 
-from .config import DATA_DIR, DENSE_WEIGHT, EMBED_MODEL
+from .config import CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, DATA_DIR, DENSE_WEIGHT, EMBED_MODEL
 from .store import store
 
 STOPWORDS = set("""a about above after again all also am an and any are as at be because been before being
@@ -21,6 +25,14 @@ through to too under until up us very was we were what when where which while wh
 with would you your yours people someone something anything actually im ive dont doesnt cant isnt s t""".split())
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
+REMOTE = bool(CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN)
+REMOTE_BATCH = 100
+REMOTE_CHARACTERS = 1500  # the model reads 512 tokens
+PAUSE = 60
+
+log = logging.getLogger(__name__)
+_down_until = 0.0
+_http = None
 _stemmer = SnowballStemmer("english")
 _model = None
 _model_lock = threading.Lock()
@@ -70,6 +82,47 @@ class BM25:
         return out
 
 
+def meaning_is_down():
+    """True for a minute after Cloudflare fails. Papers are then ordered by matching words alone."""
+    return time.monotonic() < _down_until
+
+
+def _embed_remote(texts):
+    """The same model run by Cloudflare, or None when it does not answer or the day's free use is spent."""
+    global _down_until, _http
+    if meaning_is_down():
+        return None
+    if _http is None:
+        _http = httpx.Client(timeout=20, headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"})
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/baai/bge-small-en-v1.5"
+
+    def ask(batch):
+        for last in (False, True):
+            try:
+                # "cls" is how the model was trained to be read, and what fastembed does.
+                response = _http.post(url, json={"text": [t[:REMOTE_CHARACTERS] or " " for t in batch], "pooling": "cls"})
+                response.raise_for_status()
+                vectors = np.array(response.json()["result"]["data"], dtype=np.float32)
+                if vectors.shape != (len(batch), 384):
+                    raise ValueError(f"unexpected shape {vectors.shape}")
+                return vectors
+            except httpx.HTTPStatusError as exc:
+                if last or exc.response.status_code < 500:
+                    raise
+            except httpx.TransportError:
+                if last:
+                    raise
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            vectors = np.concatenate(list(pool.map(ask, [texts[i:i + REMOTE_BATCH] for i in range(0, len(texts), REMOTE_BATCH)])))
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        answer = exc.response.text[:300] if isinstance(exc, httpx.HTTPStatusError) else exc
+        log.warning("Cloudflare did not return embeddings: %s", answer)
+        _down_until = time.monotonic() + PAUSE
+        return None
+    return vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-9)
+
+
 def _embed(texts):
     global _model
     with _model_lock:
@@ -91,11 +144,15 @@ def embed_passages(texts):
     """Unit vectors for texts, cached on disk by content."""
     if not texts:
         return np.zeros((0, 384), dtype=np.float32)
-    keys = [hashlib.sha1((EMBED_MODEL + t).encode()).hexdigest() for t in texts]
+    model = EMBED_MODEL + ("@cf" if REMOTE else "")
+    keys = [hashlib.sha1((model + t).encode()).hexdigest() for t in texts]
     found = store.get_vectors(list(set(keys)))
     missing = {k: t for k, t in zip(keys, texts) if k not in found}
     if missing:
-        new = dict(zip(missing, _embed(list(missing.values()))))
+        vectors = (_embed_remote if REMOTE else _embed)(list(missing.values()))
+        if vectors is None:
+            return np.zeros((len(texts), 384), dtype=np.float32)
+        new = dict(zip(missing, vectors))
         store.put_vectors(new)
         found.update(new)
     return np.stack([found[k] for k in keys])

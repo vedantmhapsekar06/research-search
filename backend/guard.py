@@ -7,6 +7,8 @@ import math
 import time
 from collections import defaultdict, deque
 
+from .config import ON_VERCEL
+
 MAX_BODY = 64_000  # the longest valid request, a question with its conversation, is well under this
 # Requests one address may make per minute and per hour. A class behind one school address shares these, so they
 # are set to stop scripts draining the day's free API budget, not to slow people down.
@@ -94,6 +96,8 @@ class Guard:
             if not length.isdigit() or int(length) > MAX_BODY:
                 return await refuse(413, "That request is too large.")
             who = (scope.get("client") or ("unknown",))[0]
+            if ON_VERCEL:  # it sets this header itself, so a visitor cannot fake it
+                who = dict(scope["headers"]).get(b"x-real-ip", who.encode()).decode("latin-1")
             wait = limiter.wait(who, kind_of(path))
             if wait:
                 when = f"{wait} seconds" if wait < 90 else f"{math.ceil(wait / 60)} minutes"

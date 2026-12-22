@@ -202,7 +202,11 @@ def test_preprint_joins_concepts_named_in_its_text():
     assert [n["label"] for n in nodes] == ["remote work"] and {e["source"] for e in edges} == {"W1", "A1"}
 
 
-def test_api_accepts_preprint_ids_and_rejects_others():
+def test_api_accepts_preprint_ids_and_rejects_others(monkeypatch):
+    async def busy(_params):
+        return None
+    monkeypatch.setattr(arxiv, "_get", busy)
+
     async def statuses():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t") as http:
             return [(await http.get(url)).status_code for url in (

@@ -8,6 +8,8 @@ Undergraduates often know what they want to find out but not the terms researche
 takes the question as they would say it, adds three related questions, ranks papers by meaning, and draws a live map of the citations,
 concepts and variables that link them.
 
+**Try it: https://research-search.vercel.app**
+
 ## What it does
 
 | Objective | How it is met |
@@ -90,7 +92,6 @@ Reproduce with `python -m evaluation.benchmark`.
 
 | Module | Endpoint |
 |---|---|
-| Dashboard | `GET /api/dashboard` (recent searches), `DELETE /api/dashboard/recent` |
 | Semantic search | `GET /api/search?q=` with `year_from`, `year_to`, `open_only`, `kind`, `min_citations` |
 | Paper details | `GET /api/papers/{id}?q=` (with `q`, the rank and confidence from that search) |
 | Research graph | `GET /api/graph/stream?ids=&authors=true`, `GET /api/graph/variables?ids=`, `GET /api/graph/expand/{id}` |
@@ -101,7 +102,7 @@ Interactive documentation is at `/docs`.
 
 - **Confidence** (0 to 99) rates how well a paper matches the question, not how good the paper is. It falls with rank,
   and is low for the whole list when even the best match is weak.
-- **Recent searches** are tied to a random cookie, kept for 90 days, and never shown to anyone else.
+- **Recent searches** are kept in the visitor's own browser, not on the server.
 - **Assistant** downloads the full PDF of each selected paper where a free copy exists, splits it into passages, and
   sends the ones closest to the question to Groq. It does not send the whole paper, because the free plan accepts only
   a few pages at a time. Papers that are paywalled, or whose site refuses automated downloads, are read as abstracts
@@ -128,13 +129,37 @@ Interactive documentation is at `/docs`.
 .venv\Scripts\python -m pytest
 ```
 
-## Before putting it online
+## Put it online for free
+
+No payment card is needed. [Vercel](https://vercel.com) runs the app and [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/)
+runs the embedding model, which is too heavy for a free host. `pyproject.toml` and `.vercelignore` hold the settings.
+
+1. In Cloudflare, copy the account ID and create a Workers AI API token.
+2. Sign in, build the site and create the project:
+
+   ```powershell
+   npx vercel login
+   npm --prefix frontend run build
+   npx vercel link
+   ```
+3. In the Vercel project, under Settings > Environment Variables, add `GROQ_API_KEY`, `OPENALEX_API_KEY`,
+   `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`.
+4. Publish. Repeat this after every change:
+
+   ```powershell
+   npx vercel deploy --prod
+   ```
+
+Vercel empties the cache when the app sleeps, and may run more than one copy when it is busy. Request limits then count per
+copy. If Cloudflare's free daily use runs out, papers are ordered by matching words and the page says so.
+
+## On any other host
 
 - **One process only.** The arXiv queue, request limits and search queue are kept in memory. Do not use `--workers`.
 - **Host.** It needs Python 3.11+, room for the embedding model, and a disk that survives restarts for the database. Set
   `RESEARCH_SEARCH_DATA` to a folder on that disk. Put both API keys in the host's secret settings, never in the code.
 - **Behind a host's proxy**, set `FORWARDED_ALLOW_IPS=*` (only when the app cannot be reached except through the proxy).
-  Otherwise every visitor looks like one address and they share one request limit, and the cookie is not marked secure.
+  Otherwise every visitor looks like one address and they share one request limit.
 - **Health check:** `GET /api/health`. `model_ready` turns true once the embedding model has loaded.
 - **Limits per address** are in `backend/guard.py`: 30 searches a minute and 200 an hour, 20 and 150 for AI requests.
 - **Built in:** three searches run at once and the rest queue; AI requests end within 85 seconds; complete searches are

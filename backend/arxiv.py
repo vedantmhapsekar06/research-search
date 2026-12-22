@@ -116,5 +116,16 @@ def remember(papers):
         store.put(f"paper2:{p['id']}", p, days=8)
 
 
-def recall(ids):
-    return [p for p in (store.get(f"paper2:{i}") for i in ids) if p]
+async def recall(ids):
+    """Preprints by id, asking arXiv for any this server has not seen: a host may have restarted it since the search."""
+    known = {i: store.get(f"paper2:{i}") for i in ids}
+    missing = [i for i, p in known.items() if not p]
+    if missing:
+        try:
+            body = await _get({"id_list": ",".join(i[1:].replace("_", "/") for i in missing), "max_results": len(missing)})
+            found = [p for p in map(to_paper, ET.fromstring(body).findall("a:entry", ATOM)) if p] if body else []
+        except (httpx.HTTPError, ET.ParseError, ValueError):
+            found = []
+        remember(found)
+        known.update({p["id"]: p for p in found if p["id"] in known})
+    return [p for p in known.values() if p]
