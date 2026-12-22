@@ -1,4 +1,5 @@
 """Groq client. Every caller must work when this returns None (no key, rate limit, bad output)."""
+import asyncio
 import hashlib
 import json
 import logging
@@ -16,8 +17,10 @@ def enabled():
     return bool(config.GROQ_API_KEY)
 
 
-async def ask_json(name, system, user, schema, smart=False, max_tokens=1500):
-    """One structured-output call. Results are cached because the free tier allows few calls a day."""
+async def ask_json(name, system, user, schema, smart=False, max_tokens=1500, patience=0):
+    """One structured-output call. Results are cached because the free tier allows few calls a day.
+
+    patience: seconds worth waiting, once, when the limit per minute is reached."""
     if not enabled():
         return None
     model = config.GROQ_SMART_MODEL if smart else config.GROQ_FAST_MODEL
@@ -37,8 +40,12 @@ async def ask_json(name, system, user, schema, smart=False, max_tokens=1500):
         body["reasoning_effort"] = "low"
     try:
         async with httpx.AsyncClient(timeout=40) as http:
-            response = await http.post(URL, json=body,
-                                       headers={"Authorization": f"Bearer {config.GROQ_API_KEY}"})
+            headers = {"Authorization": f"Bearer {config.GROQ_API_KEY}"}
+            response = await http.post(URL, json=body, headers=headers)
+            wait = response.headers.get("retry-after", "") if response.status_code == 429 else ""
+            if wait.isdigit() and int(wait) <= patience:
+                await asyncio.sleep(int(wait) + 0.5)
+                response = await http.post(URL, json=body, headers=headers)
         response.raise_for_status()
         value = json.loads(response.json()["choices"][0]["message"]["content"])
     except httpx.HTTPStatusError as exc:

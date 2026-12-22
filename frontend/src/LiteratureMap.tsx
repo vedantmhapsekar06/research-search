@@ -1,8 +1,20 @@
 import { forceCollide, forceLink, forceManyBody, forceSimulation, forceX, forceY, type Simulation } from "d3-force";
 import { select } from "d3-selection";
 import { zoom, zoomIdentity, type ZoomTransform } from "d3-zoom";
-import { type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, byline, type Direction, type GraphEdge, type GraphNode, type GraphStep, type Paper, safeUrl } from "./api";
+import { type CSSProperties, type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  api,
+  byline,
+  cited,
+  type Direction,
+  type GraphEdge,
+  type GraphNode,
+  type GraphStep,
+  isPreprintOnly,
+  type Paper,
+} from "./api";
+import { connectedness } from "./connectedness";
+import { paperLink } from "./router";
 
 interface SimNode extends GraphNode {
   x: number;
@@ -15,7 +27,7 @@ interface SimEdge extends Omit<GraphEdge, "source" | "target"> {
   source: SimNode;
   target: SimNode;
 }
-type Layer = "citations" | "concepts" | "variables";
+type Layer = "questions" | "citations" | "concepts" | "variables" | "authors";
 
 const SIGN: Record<Direction, string> = { increases: "+", decreases: "−", associated: "~", "no effect": "0" };
 const PHRASE: Record<Direction, string> = {
@@ -24,43 +36,78 @@ const PHRASE: Record<Direction, string> = {
   associated: "is linked to",
   "no effect": "has no effect on",
 };
-const LAYER_OF: Record<GraphEdge["type"], Layer> = {
-  cites: "citations",
+/** Layers that add their own nodes. Links between the papers themselves are always drawn. */
+const LAYER_OF: Partial<Record<GraphEdge["type"], Layer>> = {
   about: "concepts",
   studies: "variables",
   affects: "variables",
+  found: "questions",
+  rephrases: "questions",
+  written_by: "authors",
 };
 
+/** The questions and the papers each one led to. */
+function questionLayer(questions: string[], papers: Paper[]): Pick<GraphStep, "nodes" | "edges"> {
+  const id = (n: number) => `question:${n}`;
+  return {
+    nodes: questions.map((label, n) => ({ id: id(n), type: "question", label })),
+    edges: [
+      ...papers.flatMap((p) =>
+        (p.found_by ?? []).map((n): GraphEdge => ({ source: p.id, target: id(n), type: "found" })),
+      ),
+      ...questions.slice(1).map((_, n): GraphEdge => ({ source: id(n + 1), target: id(0), type: "rephrases" })),
+    ],
+  };
+}
+
 const radius = (n: GraphNode) =>
-  n.type === "paper" ? 6 + Math.min(Math.log10((n.paper?.citations ?? 0) + 1) * 2.2, 9) : 6;
+  n.type === "paper" ? (n.tier === "result" ? 11 : 6) + Math.min(Math.log10((n.paper?.citations ?? 0) + 1) * 2.2, 9) : n.type === "question" ? 9 : 6;
 /** Room for a label in screen pixels; close enough to decide which ones would collide. */
 const labelWidth = (text: string) => text.length * 6;
 const nodeLabel = (n: GraphNode) =>
   n.type === "paper" && n.paper ? byline(n.paper) : n.label.length > 26 ? `${n.label.slice(0, 25)}…` : n.label;
 
-export function LiteratureMap(props: { papers: Paper[]; focus: string | null; onFocus: (id: string | null) => void }) {
-  const { papers, focus, onFocus } = props;
+export function LiteratureMap(props: {
+  papers: Paper[];
+  question: string;
+  questions: string[];
+  focus: string | null;
+  onFocus: (id: string | null) => void;
+}) {
+  const { papers, question, questions, focus, onFocus } = props;
   const nodes = useRef(new Map<string, SimNode>());
   const edges = useRef(new Map<string, SimEdge>());
   const simulation = useRef<Simulation<SimNode, SimEdge>>(null);
   const svg = useRef<SVGSVGElement>(null);
   const userMoved = useRef(false);
   const run = useRef(0);
+  const drawn = useRef<SimNode[]>([]);
+  const places = useRef(new Map<string, { x: number; y: number }>());
+  const before = useRef("");
   const zoomer = useRef(zoom<SVGSVGElement, unknown>().scaleExtent([0.2, 4]));
   const [, redraw] = useState(0);
   const [version, setVersion] = useState(0);
   const [view, setView] = useState<ZoomTransform>(zoomIdentity);
   const [message, setMessage] = useState("");
   const [building, setBuilding] = useState(true);
-  const [layers, setLayers] = useState<Record<Layer, boolean>>({ citations: true, concepts: true, variables: true });
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [hasVariables, setHasVariables] = useState(false);
+  const [layers, setLayers] = useState<Record<Layer, boolean>>({
+    questions: false,
+    citations: false,
+    concepts: false,
+    variables: false,
+    authors: false,
+  });
   const [selected, setSelected] = useState<string | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
   const [large, setLarge] = useState(false);
 
   const fit = useCallback(() => {
     const el = svg.current;
-    if (!el || userMoved.current || nodes.current.size === 0) return;
-    const all = [...nodes.current.values()];
+    if (!el || userMoved.current || drawn.current.length === 0) return;
+    const all = drawn.current;
     const { width, height } = el.getBoundingClientRect();
     if (!width || !height) return;
     const [x0, x1] = [Math.min(...all.map((n) => n.x)) - 90, Math.max(...all.map((n) => n.x)) + 90];
@@ -74,7 +121,7 @@ export function LiteratureMap(props: { papers: Paper[]; focus: string | null; on
   useEffect(() => {
     const sim = forceSimulation<SimNode, SimEdge>()
       .alphaDecay(0.045)
-      .force("charge", forceManyBody().strength(-320))
+      .force("charge", forceManyBody().strength(-420))
       .force("x", forceX(0).strength(0.05))
       .force("y", forceY(0).strength(0.07))
       .force("collide", forceCollide<SimNode>((n) => radius(n) + 16))
@@ -110,6 +157,7 @@ export function LiteratureMap(props: { papers: Paper[]; focus: string | null; on
         ...n,
         x: (anchor?.x ?? 0) + Math.cos(angle) * distance,
         y: (anchor?.y ?? 0) + Math.sin(angle) * distance,
+        ...places.current.get(n.id), // papers already on the map stay put when more are added
       });
     }
     for (const e of step.edges) {
@@ -121,52 +169,77 @@ export function LiteratureMap(props: { papers: Paper[]; focus: string | null; on
     setVersion((v) => v + 1);
   }, []);
 
-  useEffect(() => {
-    const sim = simulation.current;
-    if (!sim) return;
-    sim.nodes([...nodes.current.values()]);
-    sim.force(
-      "link",
-      forceLink<SimNode, SimEdge>([...edges.current.values()])
-        .distance((e) => (e.type === "affects" ? 95 : 70))
-        .strength((e) => (e.type === "about" ? 0.12 : 0.3)),
-    );
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      sim.stop().alpha(1).tick(250);
-      fit();
-      redraw((n) => n + 1);
-    } else {
-      sim.alpha(0.7).restart();
-    }
-  }, [version, fit]);
-
   const ids = papers.map((p) => p.id).join(",");
+  const latest = useRef({ papers, questions });
+  latest.current = { papers, questions };
   useEffect(() => {
     run.current += 1;
-    nodes.current.clear();
-    edges.current.clear();
+    const clear = () => {
+      nodes.current.clear();
+      edges.current.clear();
+    };
+    // Showing more papers keeps the current map on screen until its larger version arrives.
+    const grew = before.current !== "" && ids.startsWith(`${before.current},`);
+    places.current = new Map(grew ? [...nodes.current].map(([id, { x, y }]) => [id, { x, y }]) : []);
+    before.current = ids;
+    let first = true;
+    if (!grew) {
+      clear();
+      setSelected(null);
+      setVersion((v) => v + 1);
+    }
     userMoved.current = false;
-    setSelected(null);
+    setHasVariables(false);
+    setFailed(false);
     setBuilding(true);
-    setMessage("Placing papers");
-    const source = new EventSource(`/api/graph/stream?ids=${ids}`);
+    setMessage(grew ? "Adding papers" : "Placing papers");
+    const source = new EventSource(`/api/graph/stream?ids=${ids}&authors=true`);
     source.onmessage = (event) => {
       const step: GraphStep = JSON.parse(event.data);
       if (step.stage === "done") {
         source.close();
         setBuilding(false);
+        setMessage((m) => (nodes.current.size && !m.startsWith("The ") ? "" : m));
         return;
+      }
+      if (step.stage === "error") setFailed(true);
+      else if (first) {
+        first = false;
+        clear();
       }
       setMessage(step.message);
       add(step);
+      if (step.stage === "papers") add(questionLayer(latest.current.questions, latest.current.papers));
     };
     source.onerror = () => {
       source.close();
       setBuilding(false);
-      setMessage("The map stopped loading. Search again to rebuild it.");
+      setFailed(true);
+      setMessage("The map could not finish loading.");
     };
     return () => source.close();
-  }, [ids, add]);
+  }, [ids, add, attempt]);
+
+  // Variables cost a call to the language model, so they are found only when someone wants to see them.
+  useEffect(() => {
+    if (!layers.variables || hasVariables || building || failed) return;
+    const current = run.current;
+    setBuilding(true);
+    setMessage("Reading abstracts for variables");
+    api
+      .variables(ids)
+      .then((step) => {
+        if (current !== run.current) return;
+        add(step);
+        setMessage(step.message);
+      })
+      .catch((e: Error) => current === run.current && setMessage(e.message))
+      .finally(() => {
+        if (current !== run.current) return;
+        setHasVariables(true);
+        setBuilding(false);
+      });
+  }, [layers.variables, hasVariables, building, failed, ids, add]);
 
   useEffect(() => {
     if (focus) setSelected(focus);
@@ -183,11 +256,6 @@ export function LiteratureMap(props: { papers: Paper[]; focus: string | null; on
     onFocus(id && papers.some((p) => p.id === id) ? id : null);
   };
 
-  const shownEdges = useMemo(
-    () => [...edges.current.values()].filter((e) => layers[LAYER_OF[e.type]]),
-    // version changes whenever the refs do
-    [layers, version],
-  );
   const shownNodes = useMemo(
     () =>
       [...nodes.current.values()].filter((n) =>
@@ -195,10 +263,55 @@ export function LiteratureMap(props: { papers: Paper[]; focus: string | null; on
           ? layers.concepts
           : n.type === "variable"
             ? layers.variables
-            : n.tier !== "foundation" || layers.citations,
+            : n.type === "author"
+              ? layers.authors
+            : n.type === "question"
+              ? layers.questions
+              : n.tier !== "foundation" || layers.citations,
       ),
+    // version changes whenever the refs do
     [layers, version],
   );
+  const connections = useMemo(() => connectedness(shownNodes, [...edges.current.values()]), [shownNodes]);
+  const shownEdges = useMemo(() => {
+    const shown = new Set(shownNodes.map((n) => n.id));
+    const visible = [...edges.current.values()].filter((e) => {
+      const layer = LAYER_OF[e.type];
+      return (!layer || layers[layer]) && shown.has(e.source.id) && shown.has(e.target.id);
+    });
+    const cites = new Set(visible.filter((e) => e.type === "cites").map((e) => `${e.source.id}|${e.target.id}`));
+    const related = connections.ties
+      .filter(({ a, b }) => !cites.has(`${a}|${b}`) && !cites.has(`${b}|${a}`))
+      .map(({ a, b, why }): SimEdge => ({
+        key: `related|${a}|${b}`,
+        type: "related",
+        source: nodes.current.get(a)!,
+        target: nodes.current.get(b)!,
+        why,
+      }));
+    return [...related, ...visible];
+  }, [shownNodes, connections, layers]);
+  useEffect(() => {
+    const sim = simulation.current;
+    if (!sim) return;
+    drawn.current = shownNodes;
+    sim.nodes(shownNodes);
+    sim.force(
+      "link",
+      forceLink<SimNode, SimEdge>([...shownEdges])
+        .distance((e) => (e.type === "rephrases" ? 180 : e.type === "affects" ? 95 : e.type === "related" ? 150 : 70))
+        .strength((e) => (e.type === "about" ? 0.12 : e.type === "found" ? 0.05 : e.type === "related" ? 0.15 : 0.3)),
+    );
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      sim.stop().alpha(1).tick(250);
+      fit();
+      redraw((n) => n + 1);
+    } else {
+      sim.alpha(0.7).restart();
+    }
+  }, [shownNodes, shownEdges, fit]);
+
+  const ranks = useMemo(() => new Map(papers.map((p, i) => [p.id, i + 1])), [papers]);
 
   const active = hovered ?? selected;
   const near = useMemo(() => {
@@ -274,18 +387,20 @@ export function LiteratureMap(props: { papers: Paper[]; focus: string | null; on
     }
   };
 
-  const count = (type: SimEdge["type"]) => [...edges.current.values()].filter((e) => e.type === type).length;
   const chosen = selected ? nodes.current.get(selected) : undefined;
-  const toggles: [Layer, string, number][] = [
-    ["citations", "Citations", count("cites")],
+  const toggles: [Layer, string, number | null][] = [
+    ...(questions.length ? [["questions", "Questions", questions.length] as [Layer, string, number]] : []),
+    ["citations", "Shared references", [...nodes.current.values()].filter((n) => n.tier === "foundation").length],
     ["concepts", "Concepts", [...nodes.current.values()].filter((n) => n.type === "concept").length],
-    ["variables", "Variables", [...nodes.current.values()].filter((n) => n.type === "variable").length],
+    ["variables", "Variables", hasVariables ? [...nodes.current.values()].filter((n) => n.type === "variable").length : null],
+    ["authors", "Authors", [...nodes.current.values()].filter((n) => n.type === "author").length],
   ];
 
   return (
     <section className={large ? "map large" : "map"} aria-label="Literature map">
       <div className="map-bar">
-        <div className="toggles" role="group" aria-label="Layers">
+        <div className="toggles" role="group" aria-label="Add to the map">
+          <span className="quiet">Add:</span>
           {toggles.map(([layer, name, n]) => (
             <button
               key={layer}
@@ -293,7 +408,7 @@ export function LiteratureMap(props: { papers: Paper[]; focus: string | null; on
               aria-pressed={layers[layer]}
               onClick={() => setLayers({ ...layers, [layer]: !layers[layer] })}
             >
-              <Glyph layer={layer} /> {name} <span className="num">{n}</span>
+              <Glyph layer={layer} /> {name} {n !== null && <span className="num">{n}</span>}
             </button>
           ))}
         </div>
@@ -311,7 +426,7 @@ export function LiteratureMap(props: { papers: Paper[]; focus: string | null; on
       </div>
 
       <div className="canvas">
-        <svg ref={svg} role="group" aria-label="Map of papers, concepts and variables" onClick={() => choose(null)}>
+        <svg ref={svg} role="group" aria-label={`Map of ${papers.length} papers and how they connect`} onClick={() => choose(null)}>
           <defs>
             {["cites", "affects"].map((t) => (
               <marker key={t} id={`arrow-${t}`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
@@ -366,9 +481,22 @@ export function LiteratureMap(props: { papers: Paper[]; focus: string | null; on
                 >
                   <title>{n.label}</title>
                   <circle className="hit" r={r + 8} />
-                  {n.type === "paper" && <circle className="mark" r={r} />}
+                  {n.type === "paper" && (
+                    <circle
+                      className="mark"
+                      r={r}
+                      style={{ "--level": `${Math.round((connections.levels.get(n.id)?.level ?? 0) * 100)}%` } as CSSProperties}
+                    />
+                  )}
+                  {ranks.has(n.id) && (
+                    <text className={(connections.levels.get(n.id)?.level ?? 0) > 0.55 ? "number on-dark" : "number"} y={4}>
+                      {ranks.get(n.id)}
+                    </text>
+                  )}
                   {n.type === "concept" && <rect className="mark" x={-r} y={-r} width={2 * r} height={2 * r} rx={2} />}
                   {n.type === "variable" && <path className="mark" d={`M0 ${-r - 2}L${r + 2} 0 0 ${r + 2} ${-r - 2} 0z`} />}
+                  {n.type === "author" && <path className="mark" d={`M${-r} ${-r / 2}L0 ${-r - 1} ${r} ${-r / 2} ${r} ${r / 2} 0 ${r + 1} ${-r} ${r / 2}z`} />}
+                  {n.type === "question" && <path className="mark" d={`M0 ${-r}L${r} ${r * 0.8} ${-r} ${r * 0.8}z`} />}
                   {labelled.has(n.id) && (
                     <text y={r + fontSize * 1.2} fontSize={fontSize}>
                       {nodeLabel(n)}
@@ -379,15 +507,24 @@ export function LiteratureMap(props: { papers: Paper[]; focus: string | null; on
             })}
           </g>
         </svg>
+        <p className="shade-key">
+          Loosely connected <span aria-hidden="true" /> Well connected
+        </p>
         <p className="map-status" aria-live="polite">
           {building && <span className="spinner" aria-hidden="true" />}
           {message}
+          {failed && (
+            <button onClick={() => setAttempt((n) => n + 1)}>Try again</button>
+          )}
         </p>
       </div>
 
       {chosen ? (
         <Detail
           node={chosen}
+          question={question}
+          close={connections.levels.get(chosen.id)?.close ?? 0}
+          ties={shownEdges.filter((e) => e.type === "related")}
           edges={[...edges.current.values()]}
           busy={building}
           onChoose={choose}
@@ -403,6 +540,8 @@ export function LiteratureMap(props: { papers: Paper[]; focus: string | null; on
 function Glyph({ layer }: { layer: Layer }) {
   return (
     <svg viewBox="-7 -7 14 14" width="12" height="12" aria-hidden="true">
+      {layer === "authors" && <path d="M-5-3 0-6 5-3 5 3 0 6-5 3z" />}
+      {layer === "questions" && <path d="M0-6 6 5-6 5z" />}
       {layer === "citations" && <circle r="5.5" />}
       {layer === "concepts" && <rect x="-5" y="-5" width="10" height="10" rx="1.5" />}
       {layer === "variables" && <path d="M0-7 7 0 0 7-7 0z" />}
@@ -429,8 +568,8 @@ function Relations({ edges }: { edges: SimEdge[] }) {
   return (
     <div className="detail">
       <p className="quiet">
-        Select a node to see what it connects to. Arrows run from a paper to the work it cites; hollow circles are
-        works that several of these papers cite.
+        Each circle is a paper, numbered by rank. Lines join papers that share references, authors or concepts; an arrow
+        means one cites the other. Darker papers are better connected. Select one to see why it is linked.
       </p>
       {affects.length > 0 && (
         <details>
@@ -444,14 +583,20 @@ function Relations({ edges }: { edges: SimEdge[] }) {
 
 function Detail(props: {
   node: SimNode;
+  question: string;
+  close: number;
+  ties: SimEdge[];
   edges: SimEdge[];
   busy: boolean;
   onChoose: (id: string) => void;
   onExpand: () => void;
 }) {
-  const { node, edges, busy, onChoose, onExpand } = props;
+  const { node, question, close, ties, edges, busy, onChoose, onExpand } = props;
   const mine = edges.filter((e) => e.source.id === node.id || e.target.id === node.id);
   const affects = mine.filter((e) => e.type === "affects");
+  const related = ties
+    .filter((e) => e.source.id === node.id || e.target.id === node.id)
+    .map((e) => ({ other: e.source.id === node.id ? e.target : e.source, why: e.why }));
   const linkList = (title: string, list: SimNode[]) =>
     list.length > 0 && (
       <>
@@ -470,20 +615,38 @@ function Detail(props: {
     return (
       <div className="detail">
         <h3>
-          <a href={safeUrl(node.paper.url)} target="_blank" rel="noreferrer">
-            {node.label}
-          </a>
+          <a href={paperLink(node.id, question)}>{node.label}</a>
         </h3>
         <p className="meta">
           {byline(node.paper)}
-          {node.paper.venue && `, ${node.paper.venue}`}. Cited {node.paper.citations.toLocaleString()} times.
+          {node.paper.venue && `, ${node.paper.venue}`}. {cited(node.paper)}
         </p>
-        <button onClick={onExpand} disabled={busy}>
-          Add connected papers
-        </button>
+        <p className="meta">
+          Closely connected to {close} other {close === 1 ? "paper" : "papers"} on this map.
+        </p>
+        {!isPreprintOnly(node.paper) && (
+          <button onClick={onExpand} disabled={busy}>
+            Add connected papers
+          </button>
+        )}
+        {related.length > 0 && (
+          <>
+            <h4>Related papers</h4>
+            <ul>
+              {related.map(({ other, why }) => (
+                <li key={other.id}>
+                  <button onClick={() => onChoose(other.id)}>{other.label}</button>{" "}
+                  <span className="quiet">({why?.join(", ")})</span>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
         {linkList("Cites", mine.filter((e) => e.type === "cites" && e.source.id === node.id).map((e) => e.target))}
         {linkList("Cited by", mine.filter((e) => e.type === "cites" && e.target.id === node.id).map((e) => e.source))}
+        {linkList("Authors with other papers here", mine.filter((e) => e.type === "written_by").map((e) => e.target))}
         {linkList("Concepts", mine.filter((e) => e.type === "about").map((e) => e.target))}
+        {linkList("Found by", mine.filter((e) => e.type === "found").map((e) => e.target))}
         {linkList("Variables", mine.filter((e) => e.type === "studies").map((e) => e.target))}
       </div>
     );
@@ -492,12 +655,18 @@ function Detail(props: {
     <div className="detail">
       <h3>{node.label}</h3>
       <p className="meta">
-        {node.type === "concept"
+        {node.type === "question"
+          ? node.id === "question:0"
+            ? "Your question."
+            : "An alternative to your question."
+          : node.type === "author"
+          ? `Wrote ${node.count} of these papers.`
+          : node.type === "concept"
           ? `Concept shared by ${node.count} of these papers.`
           : `Studied as ${node.roles?.map((r) => (r === "independent" ? "a cause (independent)" : "an outcome (dependent)")).join(" and ")} variable.`}
       </p>
       {affects.length > 0 && <RelationList edges={affects} />}
-      {linkList("Papers", mine.filter((e) => e.type === "about" || e.type === "studies").map((e) => e.source))}
+      {linkList("Papers", mine.filter((e) => e.type === "about" || e.type === "studies" || e.type === "found" || e.type === "written_by").map((e) => e.source))}
     </div>
   );
 }

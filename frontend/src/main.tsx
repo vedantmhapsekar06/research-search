@@ -1,26 +1,49 @@
-import { StrictMode, useEffect, useState } from "react";
+import { Component, type ReactNode, StrictMode, useEffect } from "react";
 import { createRoot } from "react-dom/client";
-import { Evaluate } from "./Evaluate";
+import { AssistantPage } from "./AssistantPage";
+import { ComparePage } from "./ComparePage";
+import { DashboardPage } from "./DashboardPage";
+import { PaperPage } from "./PaperPage";
+import { SelectionBar } from "./parts";
+import { currentSearch, keepSearch, useRoute } from "./router";
 import { SearchPage } from "./SearchPage";
-import { Study } from "./Study";
 import "./styles.css";
 
-const readRoute = () => window.location.hash.replace(/^#\/?/, "").split("?")[0];
+const PAGES = [
+  ["", "Dashboard"],
+  ["search", "Search"],
+  ["compare", "Compare"],
+  ["assistant", "Assistant"],
+] as const;
+
+/** One broken page shows a way out instead of a blank screen, and the menu keeps working. */
+class Boundary extends Component<{ children: ReactNode }, { broken: boolean }> {
+  state = { broken: false };
+  static getDerivedStateFromError() {
+    return { broken: true };
+  }
+  render() {
+    if (!this.state.broken) return this.props.children;
+    return (
+      <main className="page">
+        <h1>This page stopped working</h1>
+        <p>Your selected papers are saved.</p>
+        <button className="primary" onClick={() => window.location.reload()}>
+          Reload
+        </button>
+      </main>
+    );
+  }
+}
 
 function App() {
-  const [route, setRoute] = useState(readRoute);
+  const { page, id, params } = useRoute();
   useEffect(() => {
-    const update = () => {
-      const next = readRoute();
-      setRoute((current) => {
-        if (current !== next) window.scrollTo(0, 0);
-        return next;
-      });
-    };
-    window.addEventListener("hashchange", update);
-    return () => window.removeEventListener("hashchange", update);
-  }, []);
-
+    // The braces matter: newer browsers return a promise here, and React would call it as a cleanup.
+    window.scrollTo(0, 0);
+  }, [page, id]);
+  const question = params.get("q") ?? "";
+  if (page === "search" && question) keepSearch(window.location.hash);
   return (
     <>
       <header className="top">
@@ -28,18 +51,37 @@ function App() {
           Research Search
         </a>
         <nav aria-label="Main">
-          <a href="#/" aria-current={route === "" ? "page" : undefined}>
-            Search
-          </a>
-          <a href="#/evaluate" aria-current={route === "evaluate" ? "page" : undefined}>
-            Evaluation
-          </a>
-          <a href="#/study" aria-current={route === "study" ? "page" : undefined}>
-            Take the study
-          </a>
+          {PAGES.map(([path, name]) => (
+            <a key={path} href={path === "search" ? currentSearch() : `#/${path}`} aria-current={page === path ? "page" : undefined}>
+              {name}
+            </a>
+          ))}
         </nav>
       </header>
-      {route === "evaluate" ? <Evaluate /> : route === "study" ? <Study /> : <SearchPage />}
+      <Boundary key={`${page}/${id}`}>
+      {page === "search" ? (
+        <SearchPage />
+      ) : page === "paper" ? (
+        <PaperPage key={id} id={id} question={question} />
+      ) : page === "compare" ? (
+        <ComparePage />
+      ) : page === "assistant" ? (
+        <AssistantPage />
+      ) : (
+        <DashboardPage />
+      )}
+      </Boundary>
+      {page !== "compare" && page !== "assistant" && <SelectionBar />}
+      <footer className="quiet">
+        <p>
+          Papers come from <a href="https://openalex.org">OpenAlex</a> and <a href="https://arxiv.org">arXiv</a>. Thank you to
+          arXiv for use of its open access interoperability.
+        </p>
+        <p>
+          Recent searches are kept for 90 days with an anonymous cookie; you can clear them on the dashboard. Questions and
+          paper text are sent to Groq to write the AI parts, so leave out personal details.
+        </p>
+      </footer>
     </>
   );
 }

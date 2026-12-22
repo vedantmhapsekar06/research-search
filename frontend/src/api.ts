@@ -12,18 +12,26 @@ export interface Paper {
   open: boolean;
   highlight?: string;
   matched_by?: "meaning" | "words";
+  /** Which questions led here: 0 is the reader's own, 1 to 3 the alternatives. */
+  found_by?: number[];
+  source?: "openalex" | "arxiv";
+  rank?: number;
+  confidence?: number;
 }
 
 export interface SearchResult {
   question: string;
   interpreted_as: string | null;
+  alternatives: string[];
   terms: string[];
   considered: number;
   semantic_index: boolean;
+  arxiv: boolean;
+  notice: string | null;
   papers: Paper[];
 }
 
-export type NodeType = "paper" | "concept" | "variable";
+export type NodeType = "paper" | "concept" | "variable" | "question" | "author";
 export interface GraphNode {
   id: string;
   type: NodeType;
@@ -37,12 +45,14 @@ export type Direction = "increases" | "decreases" | "associated" | "no effect";
 export interface GraphEdge {
   source: string;
   target: string;
-  type: "cites" | "about" | "studies" | "affects";
+  type: "cites" | "about" | "studies" | "affects" | "found" | "rephrases" | "written_by" | "related";
+  /** On a "related" edge: what the two papers have in common. */
+  why?: string[];
   direction?: Direction;
   evidence?: { paper_id: string; text: string }[];
 }
 export interface GraphStep {
-  stage: "papers" | "concepts" | "citations" | "variables" | "done" | "error";
+  stage: "papers" | "concepts" | "citations" | "authors" | "variables" | "done" | "error";
   message: string;
   nodes: GraphNode[];
   edges: GraphEdge[];
@@ -55,49 +65,93 @@ export interface Explanation {
   caution: string;
 }
 
-export interface Metrics {
-  ndcg10: number;
-  success1: number;
-  success5: number;
-  success10: number;
-  scanned: number;
-}
-export interface Benchmark {
-  dataset: string;
-  papers: number;
-  questions: number;
-  scan_limit: number;
-  overall: Record<"keyword" | "meaning" | "hybrid", Metrics>;
-  difference: Record<keyof Metrics, { mean: number; ci95: [number, number] }>;
-  median_ms: Record<"keyword" | "hybrid", number>;
+export interface Filters {
+  from: string;
+  to: string;
+  kind: string;
+  cites: string;
+  open: boolean;
 }
 
-export interface StudySystem {
-  tasks: number;
-  success: number;
-  median_seconds: number;
-  mean_queries: number;
-  mean_opened: number;
+export interface Dashboard {
+  recent: {
+    query: string;
+    searched_at: number;
+    filters: {
+      year_from: number | null;
+      year_to: number | null;
+      open_only: boolean;
+      kind: string | null;
+      min_citations: number;
+    };
+  }[];
 }
-export interface StudyResults {
-  participants: number;
-  systems: Partial<Record<"keyword" | "semantic", StudySystem>>;
-  p_time: number | null;
-  p_success: number | null;
-  sus_mean: number | null;
-  preferred: Record<"keyword" | "semantic" | "none", number>;
-  ready: boolean;
+
+export interface PaperDetails extends Omit<Paper, "citations" | "rank" | "confidence"> {
+  type: string | null;
+  citations: number | null;
+  keywords: { name: string; score: number }[];
+  reference_count: number;
+  rank: number | null;
+  confidence: number | null;
 }
-export interface StudySession {
-  session_id: string;
-  participant: number;
-  time_limit: number;
-  tasks: { position: number; text: string; system: "A" | "B"; done: boolean }[];
+
+export interface Quoted {
+  text: string;
+  quote: string;
+  /** Page of the full text, or null when the quote is from the abstract. */
+  page: number | null;
 }
-export interface StudyDoc {
-  id: string;
-  title: string;
-  abstract: string;
+export interface Citation {
+  number: number;
+  paper_id: string;
+  quote: string;
+  /** Page of the full text; null for the abstract, absent where only abstracts are read. */
+  page?: number | null;
+}
+export interface Reading {
+  paper_id: string;
+  read: "full" | "abstract";
+  reason: "blocked" | "not free" | null;
+  pages: number;
+  pdf: string | null;
+}
+export interface Statement {
+  text: string;
+  citations: Citation[];
+}
+export interface Comparison {
+  papers: {
+    paper_id: string;
+    title: string;
+    year: number | null;
+    read: "full" | "abstract";
+    pdf: string | null;
+    kind: string;
+    methodology: Quoted | null;
+    datasets: Quoted | null;
+    findings: Quoted | null;
+    variables: { name: string; role: string }[];
+  }[];
+  similarities: Statement[];
+  differences: Statement[];
+}
+export interface Answer {
+  question: string;
+  answered: boolean;
+  answer: string;
+  claims: Statement[];
+  sources: {
+    number: number;
+    paper_id: string;
+    title: string;
+    authors: string[];
+    author_count: number;
+    year: number | null;
+    cited: boolean;
+    read: "full" | "abstract";
+    pdf: string | null;
+  }[];
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -106,7 +160,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     response = await fetch(path, init);
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw error;
-    throw new Error("The server is not responding. Check that it is still running.");
+    throw new Error("Could not reach the server. Check your connection and try again.");
   }
   if (!response.ok) {
     const body = await response.json().catch(() => null);
@@ -115,7 +169,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json();
 }
 
-const post = <T>(path: string, body: unknown = {}) =>
+const post = <T>(path: string, body: unknown) =>
   request<T>(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -124,29 +178,29 @@ const post = <T>(path: string, body: unknown = {}) =>
 
 export const api = {
   status: () => request<{ llm: boolean }>("/api/status"),
-  search: (q: string, yearFrom: string, openOnly: boolean, signal: AbortSignal) => {
-    const params = new URLSearchParams({ q, open_only: String(openOnly) });
-    if (yearFrom) params.set("year_from", yearFrom);
+  search: (q: string, filters: Filters, signal: AbortSignal) => {
+    const params = new URLSearchParams({ q, open_only: String(filters.open) });
+    if (filters.from) params.set("year_from", filters.from);
+    if (filters.to) params.set("year_to", filters.to);
+    if (filters.kind) params.set("kind", filters.kind);
+    if (filters.cites) params.set("min_citations", filters.cites);
     return request<SearchResult>(`/api/search?${params}`, { signal });
   },
   explain: (id: string) => request<Explanation>(`/api/explain/${id}`),
+  variables: (ids: string) =>
+    request<Pick<GraphStep, "message" | "nodes" | "edges">>(`/api/graph/variables?ids=${ids}`),
   expand: (id: string) => request<Pick<GraphStep, "nodes" | "edges">>(`/api/graph/expand/${id}`),
-  benchmark: () => request<Benchmark>("/api/benchmark"),
-  study: {
-    start: () => post<StudySession>("/api/study/start"),
-    begin: (session_id: string, position: number) => post("/api/study/begin", { session_id, position }),
-    search: (session_id: string, position: number, query: string) =>
-      post<StudyDoc[]>("/api/study/search", { session_id, position, query }),
-    opened: (session_id: string, position: number) => post("/api/study/opened", { session_id, position }),
-    answer: (session_id: string, position: number, doc_id: string | null) =>
-      post("/api/study/answer", { session_id, position, doc_id }),
-    finish: (session_id: string, sus: number[], preferred: string) =>
-      post("/api/study/finish", { session_id, sus, preferred }),
-    results: () => request<StudyResults>("/api/study/results"),
-  },
+  dashboard: () => request<Dashboard>("/api/dashboard"),
+  clearRecent: () => request("/api/dashboard/recent", { method: "DELETE" }),
+  paper: (id: string, question: string) =>
+    request<PaperDetails>(`/api/papers/${encodeURIComponent(id)}${question ? `?${new URLSearchParams({ q: question })}` : ""}`),
+  compare: (ids: string[]) => post<Comparison>("/api/compare", { ids }),
+  read: (ids: string[]) => post<Reading[]>("/api/papers/read", { ids }),
+  ask: (ids: string[], question: string, history: { question: string; answer: string }[]) =>
+    post<Answer>("/api/assistant", { ids, question, history }),
 };
 
-export function byline(paper: Paper): string {
+export function byline(paper: Pick<Paper, "authors" | "author_count" | "year">): string {
   const surname = (name: string) => name.split(" ").at(-1) ?? name;
   const [first, second] = paper.authors;
   const who = !first
@@ -158,6 +212,11 @@ export function byline(paper: Paper): string {
         : `${surname(first)} et al.`;
   return `${who} ${paper.year ?? ""}`.trim();
 }
+
+/** arXiv does not count citations, so a zero there would mislead. */
+export const isPreprintOnly = (paper: Paper) => paper.id.startsWith("A");
+export const cited = (paper: Paper) =>
+  isPreprintOnly(paper) ? "Citations not counted." : `Cited ${paper.citations.toLocaleString()} times.`;
 
 /** Only http(s) links from the paper index are ever made clickable. */
 export const safeUrl = (url: string | null | undefined) =>

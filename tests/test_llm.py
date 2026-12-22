@@ -16,7 +16,7 @@ def groq(monkeypatch, tmp_path):
 
     def handle(request):
         seen.append(request)
-        return httpx.Response(state["status"], json={"choices": [{"message": {"content": state["content"]}}]})
+        return httpx.Response(state["status"], headers=state.get("headers"), json={"choices": [{"message": {"content": state["content"]}}]})
 
     real = httpx.AsyncClient
     monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **k: real(transport=httpx.MockTransport(handle), **k))
@@ -43,6 +43,18 @@ def test_request_uses_strict_schema_and_caches(groq):
 def test_failures_return_none(groq, change):
     groq[1].update(change)
     assert ask() is None
+
+
+@pytest.mark.parametrize("wait, calls", [("2", 2), ("60", 1)])
+def test_a_short_limit_is_waited_out_once(groq, monkeypatch, wait, calls):
+    seen, state = groq
+    state.update(status=429, headers={"retry-after": wait})
+
+    async def sleep(_seconds):
+        state.update(status=200)
+    monkeypatch.setattr(llm.asyncio, "sleep", sleep)
+    result = asyncio.run(llm.ask_json("t", "s", "u", llm.obj(answer=llm.TEXT), patience=10))
+    assert (result is not None) == (calls == 2) and len(seen) == calls
 
 
 def test_no_key_makes_no_request(groq, monkeypatch):

@@ -3,7 +3,7 @@ import asyncio
 import numpy as np
 import pytest
 
-from backend import extract, graph, llm, openalex, search
+from backend import arxiv, extract, graph, llm, openalex, search
 from backend.ranking import BM25, content_words, fuse, split_sentences
 
 
@@ -11,6 +11,7 @@ def paper(pid, title="Title", abstract="An abstract about sleep.", refs=(), keyw
     return {"id": pid, "title": title, "abstract": abstract, "year": 2020, "authors": ["Ada Lovelace"],
             "author_count": 1, "venue": None, "citations": citations, "url": "https://doi.org/x", "pdf": None,
             "open": False, "type": "article", "references": list(refs),
+            "people": [{"id": "A1", "name": "Ada Lovelace"}],
             "keywords": [{"name": k, "score": 0.9} for k in keywords]}
 
 
@@ -42,8 +43,8 @@ def test_ranking_prefers_meaning_over_shared_words():
 
 def test_highlight_is_a_sentence_from_the_abstract():
     p = paper("W1", abstract="We recruited forty adults for this trial. Lack of sleep reduced their memory for word lists.")
-    out = search.add_highlights([p], "does poor sleep hurt memory")
-    assert out[0]["highlight"] == "Lack of sleep reduced their memory for word lists."
+    search.add_highlights([p], "does poor sleep hurt memory")
+    assert p["highlight"] == "Lack of sleep reduced their memory for word lists."
 
 
 def test_merge_drops_repeat_titles_and_missing_abstracts():
@@ -117,7 +118,7 @@ def test_graph_survives_failure_of_a_later_stage(monkeypatch):
     async def collect():
         return [s async for s in graph.stream(["W1", "W2"])]
     steps = asyncio.run(collect())
-    assert [s["stage"] for s in steps] == ["papers", "concepts", "citations", "variables"]
+    assert [s["stage"] for s in steps] == ["papers", "concepts", "citations"]
     assert steps[2]["message"] == "budget used up"
 
 
@@ -130,6 +131,8 @@ def test_search_falls_back_when_semantic_index_is_paused(monkeypatch):
 
     async def no_llm(*_a, **_k):
         return None
+    monkeypatch.setattr(arxiv, "search", no_llm)
+    monkeypatch.setattr(openalex, "arxiv_search", keyword)
     monkeypatch.setattr(openalex, "semantic_search", paused)
     monkeypatch.setattr(openalex, "keyword_search", keyword)
     monkeypatch.setattr(llm, "ask_json", no_llm)

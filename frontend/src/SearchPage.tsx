@@ -1,17 +1,31 @@
-import { type FormEvent, useEffect, useRef, useState } from "react";
-import { api, byline, type Explanation, type Paper, safeUrl, type SearchResult } from "./api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, byline, cited, type Filters, type Paper, safeUrl, type SearchResult } from "./api";
 import { LiteratureMap } from "./LiteratureMap";
+import { AskForm, Confidence, EXAMPLES, PickButton, useExplanation, useLlm, useTitle } from "./parts";
+import { keepSearch, paperLink, readRoute } from "./router";
 
-const EXAMPLES = [
-  "Why do I forget what I studied after staying up all night?",
-  "Does scrolling social media make teenagers feel worse about themselves?",
-  "Do plants in an office actually help people focus?",
-  "Why do people believe fake news?",
-];
+const NO_QUESTIONS: string[] = [];
+const NO_PAPERS: Paper[] = [];
+const FIRST = 10;
+const MORE = 5;
+type Query = Filters & { q: string };
 
-function readUrl() {
-  const params = new URLSearchParams(window.location.hash.split("?")[1] ?? "");
-  return { q: params.get("q") ?? "", from: params.get("from") ?? "", open: params.get("open") === "1" };
+// Kept while the site is open, so coming back from a paper does not repeat a slow search.
+const remembered = new Map<string, SearchResult>();
+const lengths = new Map<string, number>();
+
+function readUrl(): Query {
+  const { params } = readRoute();
+  const get = (name: string) => params.get(name) ?? "";
+  return { q: get("q"), from: get("from"), to: get("to"), kind: get("kind"), cites: get("cites"), open: get("open") === "1" };
+}
+
+export function searchLink({ q, open, ...filters }: Partial<Query> & { q: string }) {
+  const params = new URLSearchParams();
+  if (q.trim()) params.set("q", q.trim());
+  for (const [name, value] of Object.entries(filters)) if (value) params.set(name, value);
+  if (open) params.set("open", "1");
+  return `#/search${params.size ? `?${params}` : ""}`;
 }
 
 export function SearchPage() {
@@ -21,11 +35,23 @@ export function SearchPage() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [focus, setFocus] = useState<string | null>(null);
-  const [llm, setLlm] = useState(false);
+  const llm = useLlm() ?? false;
   const [attempt, setAttempt] = useState(0);
+  useTitle(query.q || "Search");
+  const key = JSON.stringify(query);
+  const [shown, setShown] = useState(() => lengths.get(key) ?? FIRST);
+  const all = result?.papers ?? NO_PAPERS;
+  const papers = useMemo(() => all.slice(0, shown), [all, shown]);
+
+  const more = () => {
+    const next = shown + MORE;
+    lengths.set(key, next);
+    setShown(next);
+    // Continue reading, or tabbing, from the first new paper.
+    requestAnimationFrame(() => document.getElementById(`paper-${shown + 1}`)?.focus({ preventScroll: true }));
+  };
 
   useEffect(() => {
-    api.status().then((s) => setLlm(s.llm), () => {});
     const update = () => {
       const next = readUrl();
       setQuery(next);
@@ -43,12 +69,21 @@ export function SearchPage() {
       setLoading(false);
       return;
     }
+    const known = remembered.get(key);
+    if (known) {
+      setResult(known);
+      setShown(lengths.get(key) ?? FIRST);
+      setLoading(false);
+      return;
+    }
     const controller = new AbortController();
     setLoading(true);
     api
-      .search(query.q, query.from, query.open, controller.signal)
+      .search(query.q, query, controller.signal)
       .then((r) => {
+        remembered.set(key, r);
         setResult(r);
+        setShown(lengths.get(key) ?? FIRST);
         setLoading(false);
       })
       .catch((e: Error) => {
@@ -58,18 +93,24 @@ export function SearchPage() {
         setLoading(false);
       });
     return () => controller.abort();
-  }, [query, attempt]);
+  }, [query, key, attempt]);
 
-  const go = (q: string, from = query.from, open = query.open) => {
-    const params = new URLSearchParams();
-    if (q.trim()) params.set("q", q.trim());
-    if (from) params.set("from", from);
-    if (open) params.set("open", "1");
-    window.location.hash = `/?${params}`;
+  const go = (q: string, change: Partial<Filters> = {}) => {
+    const link = searchLink({ ...query, q, ...change });
+    if (link !== searchLink(query)) {
+      window.location.hash = link;
+      return;
+    }
+    // Asking the same again is only worth the wait when a source was busy the first time.
+    if (result && result.semantic_index && result.arxiv && !result.notice) return;
+    remembered.delete(key);
+    setAttempt((n) => n + 1);
   };
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    go(text);
+
+  const clear = () => {
+    keepSearch("");
+    setText("");
+    window.location.hash = "#/search";
   };
 
   const started = Boolean(result || loading || error);
@@ -79,32 +120,53 @@ export function SearchPage() {
     <main className={started ? "search started" : "search"}>
       <section className="ask">
         {!started && <h1>What are you trying to find out?</h1>}
-        <form onSubmit={submit} role="search">
-          <input
-            type="search"
-            aria-label="Your question"
-            placeholder="Ask in your own words"
-            value={text}
-            minLength={3}
-            maxLength={500}
-            onChange={(e) => setText(e.target.value)}
-          />
-          <button className="primary" type="submit" disabled={text.trim().length < 3}>
-            Find papers
-          </button>
-        </form>
+        <AskForm text={text} onText={setText} onAsk={() => go(text)} onClear={started || text ? clear : undefined} />
         <div className="filters">
           <label>
             Published
-            <select value={query.from} onChange={(e) => go(text, e.target.value)}>
+            <select value={query.from} onChange={(e) => go(text, { from: e.target.value })}>
               <option value="">any time</option>
               <option value={thisYear - 5}>last 5 years</option>
               <option value={thisYear - 10}>last 10 years</option>
               <option value={thisYear - 20}>last 20 years</option>
+              {query.from && ![5, 10, 20].includes(thisYear - Number(query.from)) && (
+                <option value={query.from}>since {query.from}</option>
+              )}
             </select>
           </label>
           <label>
-            <input type="checkbox" checked={query.open} onChange={(e) => go(text, query.from, e.target.checked)} />
+            Up to
+            <select value={query.to} onChange={(e) => go(text, { to: e.target.value })}>
+              <option value="">now</option>
+              {Array.from({ length: 60 }, (_, i) => thisYear - 1 - i)
+                .filter((y) => !query.from || y >= Number(query.from))
+                .map((y) => (
+                  <option key={y}>{y}</option>
+                ))}
+            </select>
+          </label>
+          <label>
+            Type
+            <select value={query.kind} onChange={(e) => go(text, { kind: e.target.value })}>
+              <option value="">any</option>
+              <option value="article">journal article</option>
+              <option value="review">review</option>
+              <option value="preprint">preprint</option>
+              <option value="book-chapter">book chapter</option>
+            </select>
+          </label>
+          <label>
+            Cited
+            <select value={query.cites} onChange={(e) => go(text, { cites: e.target.value })}>
+              <option value="">any number</option>
+              <option value="10">10+ times</option>
+              <option value="50">50+ times</option>
+              <option value="100">100+ times</option>
+              <option value="500">500+ times</option>
+            </select>
+          </label>
+          <label>
+            <input type="checkbox" checked={query.open} onChange={(e) => go(text, { open: e.target.checked })} />
             Free to read only
           </label>
         </div>
@@ -127,30 +189,71 @@ export function SearchPage() {
           </p>
         )}
         {!loading && result?.papers.length === 0 && (
-          <p>No papers matched. Try describing the idea differently, or widen the date range.</p>
+          <p>No papers matched. Try describing the idea differently, or remove a filter.</p>
         )}
       </div>
 
       {result && result.papers.length > 0 && (
         <div className="split" aria-busy={loading}>
           <section className="results" aria-label="Papers">
-            <Interpretation result={result} />
+            <Interpretation result={result} shown={papers.length} llm={llm} onAsk={(q) => go(q)} />
             <ol>
-              {result.papers.map((p) => (
-                <PaperCard key={p.id} paper={p} llm={llm} focused={focus === p.id} onFocus={setFocus} />
+              {papers.map((p, i) => (
+                <PaperCard
+                  key={p.id}
+                  paper={p}
+                  rank={i + 1}
+                  question={result.question}
+                  llm={llm}
+                  numbered={result.alternatives.length > 0}
+                  focused={focus === p.id}
+                  onFocus={setFocus}
+                />
               ))}
             </ol>
+            {papers.length < all.length ? (
+              <button className="more" onClick={more}>
+                Show {Math.min(MORE, all.length - papers.length)} more papers
+              </button>
+            ) : (
+              all.length > FIRST && (
+                <p className="quiet end">These are the {all.length} closest papers. To find others, reword your question.</p>
+              )
+            )}
           </section>
-          <LiteratureMap papers={result.papers} focus={focus} onFocus={setFocus} />
+          <LiteratureMap
+            papers={papers}
+            question={result.question}
+            questions={result.alternatives.length ? [result.question, ...result.alternatives] : NO_QUESTIONS}
+            focus={focus}
+            onFocus={setFocus}
+          />
         </div>
       )}
     </main>
   );
 }
 
-function Interpretation({ result }: { result: SearchResult }) {
+function Interpretation(props: { result: SearchResult; shown: number; llm: boolean; onAsk: (q: string) => void }) {
+  const { result, shown, llm, onAsk } = props;
+  const fromArxiv = result.papers.slice(0, shown).filter((p) => p.source === "arxiv").length;
   return (
     <div className="interpretation">
+      {result.notice && <p className="error">{result.notice}</p>}
+      {result.alternatives.length > 0 && (
+        <>
+          <h2>Questions searched</h2>
+          <ol className="asked">
+            <li>{result.question}</li>
+            {result.alternatives.map((q) => (
+              <li key={q}>
+                <button onClick={() => onAsk(q)}>{q}</button>
+              </li>
+            ))}
+          </ol>
+        </>
+      )}
+      {!llm && <p className="quiet">Alternative questions are not set up on this server.</p>}
       {result.interpreted_as ? (
         <p>
           In research terms: <q>{result.interpreted_as}</q>
@@ -159,8 +262,10 @@ function Interpretation({ result }: { result: SearchResult }) {
         result.terms.length > 0 && <p>Also searched: {result.terms.join(", ")}</p>
       )}
       <p className="quiet">
-        Best {result.papers.length} of {result.considered} papers compared with your question.
-        {!result.semantic_index && " OpenAlex’s meaning index is paused, so some papers may be missing."}
+        The {shown} most relevant of {result.considered} papers, best match first.
+        {fromArxiv > 0 && ` ${fromArxiv} from arXiv.`}
+        {!result.semantic_index && " OpenAlex’s meaning index is busy, so some papers may be missing."}
+        {!result.arxiv && " arXiv did not answer in time."}
       </p>
     </div>
   );
@@ -178,73 +283,77 @@ function Abstract({ text, highlight }: { text: string; highlight?: string }) {
   );
 }
 
-function PaperCard(props: { paper: Paper; llm: boolean; focused: boolean; onFocus: (id: string | null) => void }) {
-  const { paper, llm, focused, onFocus } = props;
+function PaperCard(props: {
+  paper: Paper;
+  rank: number;
+  question: string;
+  llm: boolean;
+  numbered: boolean;
+  focused: boolean;
+  onFocus: (id: string | null) => void;
+}) {
+  const { paper, rank, question, llm, numbered, focused, onFocus } = props;
   const [open, setOpen] = useState(false);
-  const [explanation, setExplanation] = useState<Explanation | null>(null);
-  const [note, setNote] = useState("");
+  const { explain, explained, view } = useExplanation(paper.id);
   const card = useRef<HTMLLIElement>(null);
 
-  // Selecting a paper on the map brings its card into view; a click here is already in view.
+  // Selecting a paper on the map brings its card into view. On a narrow screen the map is below the papers, and
+  // that would pull the reader away from it.
   useEffect(() => {
-    if (focused) card.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    if (focused && window.matchMedia("(min-width: 901px)").matches) card.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }, [focused]);
-
-  const explain = async () => {
-    setNote("Reading the abstract…");
-    try {
-      setExplanation(await api.explain(paper.id));
-      setNote("");
-    } catch (e) {
-      setNote((e as Error).message);
-    }
-  };
 
   const pdf = safeUrl(paper.pdf);
   return (
-    <li ref={card} className={focused ? "paper focused" : "paper"}>
+    <li ref={card} id={`paper-${rank}`} tabIndex={-1} className={focused ? "paper focused" : "paper"}>
       <h2>
+        <span className="rank" aria-label={`Rank ${rank}`}>
+          {rank}
+        </span>
         <a href={safeUrl(paper.url)} target="_blank" rel="noreferrer">
           {paper.title}
         </a>
       </h2>
       <p className="meta">
         {byline(paper)}
-        {paper.venue && `, ${paper.venue}`}. Cited {paper.citations.toLocaleString()} times.
+        {paper.venue && `, ${paper.venue}`}. {cited(paper)}
       </p>
+      <p className="meta">
+        <Confidence value={paper.confidence} />
+      </p>
+      {numbered && paper.found_by && (
+        <p className="meta">
+          Found by {paper.found_by.length > 1 ? "questions" : "question"} {paper.found_by.map((n) => n + 1).join(", ")}
+        </p>
+      )}
       {open ? (
         <Abstract text={paper.abstract} highlight={paper.highlight} />
       ) : (
         paper.highlight && <p className="highlight">{paper.highlight}</p>
       )}
       <div className="actions">
+        <PickButton paper={paper} />
+        <a href={paperLink(paper.id, question)}>Details</a>
         <button aria-expanded={open} onClick={() => setOpen(!open)}>
           {open ? "Hide abstract" : "Read abstract"}
         </button>
-        <button aria-pressed={focused} onClick={() => onFocus(focused ? null : paper.id)}>
+        <button
+          aria-pressed={focused}
+          onClick={() => {
+            onFocus(focused ? null : paper.id);
+            if (!focused) document.querySelector(".map")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+          }}
+        >
           Show on map
         </button>
-        {llm && !explanation && <button onClick={explain}>Explain simply</button>}
+        {llm && !explained && <button onClick={explain}>Explain simply</button>}
         {pdf && (
           <a href={pdf} target="_blank" rel="noreferrer">
             Free full text
           </a>
         )}
       </div>
-      {note && <p className="quiet">{note}</p>}
-      {explanation && (
-        <dl className="explain">
-          <dt>Question</dt>
-          <dd>{explanation.question}</dd>
-          <dt>Method</dt>
-          <dd>{explanation.method}</dd>
-          <dt>Finding</dt>
-          <dd>{explanation.finding}</dd>
-          <dt>Be careful</dt>
-          <dd>{explanation.caution}</dd>
-          <dd className="quiet">Written by AI from the abstract. Check the paper before citing it.</dd>
-        </dl>
-      )}
+      {view}
     </li>
   );
 }

@@ -2,15 +2,18 @@
 import asyncio
 from collections import Counter, defaultdict
 
-from . import extract, openalex
+from . import extract, openalex, sources
+from .ranking import words
 
-MAX_PAPERS = 20
-LLM_PAPERS = 10  # keeps one extraction call inside Groq's free tokens-per-minute limit
+MAX_PAPERS = 30
+# Papers per extraction call. The page shows 10 papers, then 5 more at a time, so each call is answered from the
+# cache when the list grows. Ten also keeps a call inside Groq's free tokens-per-minute limit.
+FIRST_BATCH, BATCH = 10, 5
 
 
 def paper_node(paper, tier):
     return {"id": paper["id"], "type": "paper", "tier": tier, "label": paper["title"],
-            "paper": {k: v for k, v in paper.items() if k not in ("references", "keywords")}}
+            "paper": {k: v for k, v in paper.items() if k not in ("references", "keywords", "people")}}
 
 
 def citation_edges(papers):
@@ -35,10 +38,33 @@ def concept_layer(papers, limit=12):
             if k["score"] >= 0.3 and p["id"] not in owners[name]:
                 owners[name].append(p["id"])
                 weight[name] += k["score"]
+    # Preprints arrive without keywords, so they join a concept when their own text names it.
+    for p in papers:
+        if not p["keywords"]:
+            text = f" {' '.join(words(p['title'] + ' ' + p['abstract']))} "
+            for name in owners:
+                if f" {' '.join(words(name))} " in text:
+                    owners[name].append(p["id"])
     names = [n for n, _ in weight.most_common() if len(owners[n]) >= 2][:limit]
     nodes = [{"id": f"concept:{n}", "type": "concept", "label": n, "count": len(owners[n])} for n in names]
     edges = [{"source": pid, "target": f"concept:{n}", "type": "about"} for n in names for pid in owners[n]]
     return nodes, edges
+
+
+def author_layer(papers, limit=12):
+    """People who wrote at least two of these papers."""
+    known = {a["name"].lower(): a["id"] for p in papers for a in p.get("people", []) if a["id"]}
+    names, owners = {}, defaultdict(list)
+    for p in papers:
+        for a in p.get("people", []):
+            # arXiv gives names without ids, so a preprint author is matched by exact name.
+            key = a["id"] or known.get(a["name"].lower()) or a["name"].lower()
+            names.setdefault(key, a["name"])
+            if p["id"] not in owners[key]:
+                owners[key].append(p["id"])
+    keys = sorted((k for k in owners if len(owners[k]) >= 2), key=lambda k: (-len(owners[k]), names[k]))[:limit]
+    nodes = [{"id": f"author:{k}", "type": "author", "label": names[k], "count": len(owners[k])} for k in keys]
+    return nodes, [{"source": pid, "target": f"author:{k}", "type": "written_by"} for k in keys for pid in owners[k]]
 
 
 def variable_layer(relations):
@@ -62,11 +88,32 @@ def variable_layer(relations):
     return nodes, edges
 
 
-async def stream(ids):
-    """Yield {stage, message, nodes, edges} dicts. Later stages may fail without losing earlier ones."""
-    papers = await openalex.by_ids(ids[:MAX_PAPERS])
+async def in_order(ids):
+    papers = await sources.by_ids(ids[:MAX_PAPERS])
     order = {pid: i for i, pid in enumerate(ids)}
-    papers.sort(key=lambda p: order.get(p["id"], 999))
+    return sorted(papers, key=lambda p: order.get(p["id"], 999))
+
+
+async def variables(ids):
+    """The variables these papers study and how each affects another. Read only when a reader asks for them."""
+    papers = await in_order(ids)
+    batches = [papers[:FIRST_BATCH]] + [papers[i:i + BATCH] for i in range(FIRST_BATCH, len(papers), BATCH)]
+    relations, method = [], "sentence patterns"
+    for batch in filter(None, batches):
+        found = await extract.from_llm(batch)
+        if found is None:
+            found = [r for p in batch for r in extract.from_patterns(p)]
+        else:
+            method = "Groq"
+        relations += found
+    nodes, edges = variable_layer(await asyncio.to_thread(extract.merge_names, relations))
+    message = f"Variables found with {method}" if nodes else "No variables found in these abstracts"
+    return {"message": message, "nodes": nodes, "edges": edges}
+
+
+async def stream(ids, authors=False):
+    """Yield {stage, message, nodes, edges} dicts. Later stages may fail without losing earlier ones."""
+    papers = await in_order(ids)
     if not papers:
         yield {"stage": "error", "message": "None of these papers could be loaded.", "nodes": [], "edges": []}
         return
@@ -76,6 +123,7 @@ async def stream(ids):
     nodes, edges = concept_layer(papers)
     yield {"stage": "concepts", "message": "Linking shared concepts", "nodes": nodes, "edges": edges}
 
+    foundations = []
     try:
         foundations = await openalex.by_ids(shared_references(papers))
         known = {(e["source"], e["target"]) for e in citation_edges(papers)}
@@ -85,12 +133,9 @@ async def stream(ids):
     except openalex.SourceError as exc:
         yield {"stage": "citations", "message": str(exc), "nodes": [], "edges": []}
 
-    relations, method = await extract.from_llm(papers[:LLM_PAPERS]), "Groq"
-    if relations is None:
-        relations, method = [r for p in papers for r in extract.from_patterns(p)], "sentence patterns"
-    relations = await asyncio.to_thread(extract.merge_names, relations)
-    nodes, edges = variable_layer(relations)
-    yield {"stage": "variables", "message": f"Variables found with {method}", "nodes": nodes, "edges": edges}
+    if authors:
+        nodes, edges = author_layer(papers + foundations)
+        yield {"stage": "authors", "message": "Linking shared authors", "nodes": nodes, "edges": edges}
 
 
 async def expand(paper_id):

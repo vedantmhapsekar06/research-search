@@ -11,6 +11,9 @@ from .config import DATA_DIR
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS searches (
+  visitor TEXT NOT NULL, query TEXT NOT NULL, filters TEXT NOT NULL, papers TEXT NOT NULL,
+  created REAL NOT NULL, PRIMARY KEY (visitor, query));
 CREATE TABLE IF NOT EXISTS study_sessions (
   id TEXT PRIMARY KEY, number INTEGER NOT NULL UNIQUE, created REAL NOT NULL,
   swap_labels INTEGER NOT NULL, sus TEXT, preferred TEXT, finished REAL);
@@ -27,6 +30,8 @@ class Store:
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path or DATA_DIR / "app.db", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")  # a crash or restart cannot leave a half-written file
+        self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript(SCHEMA)
 
     def query(self, sql, args=()):
@@ -58,6 +63,11 @@ class Store:
         with self.lock, self.db:
             self.db.executemany("INSERT OR REPLACE INTO vectors VALUES (?,?)",
                                 [(k, v.astype(np.float32).tobytes()) for k, v in items.items()])
+
+    def tidy(self, vectors=150_000):
+        """Drop expired entries and the oldest vectors, so the file cannot fill the disk."""
+        self.execute("DELETE FROM cache WHERE expires<?", (time.time(),))
+        self.execute("DELETE FROM vectors WHERE rowid<=(SELECT MAX(rowid) FROM vectors)-?", (vectors,))
 
 
 store = Store()
